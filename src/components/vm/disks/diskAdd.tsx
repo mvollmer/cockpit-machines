@@ -4,30 +4,22 @@
  * Copyright (C) 2018 Red Hat, Inc.
  */
 
-import type { VM, VMDisk, VMDiskDevice, StoragePool, StorageVolume } from '../../../types';
+import type { VM, VMDisk, VMDiskDevice } from '../../../types';
 
+import cockpit from 'cockpit';
 import React from 'react';
-import { Bullseye } from "@patternfly/react-core/dist/esm/layouts/Bullseye";
+
 import { ExpandableSection } from "@patternfly/react-core/dist/esm/components/ExpandableSection";
 import { Form } from "@patternfly/react-core/dist/esm/components/Form";
 import { Grid } from "@patternfly/react-core/dist/esm/layouts/Grid";
 import {
     Modal, ModalBody, ModalFooter, ModalHeader
 } from '@patternfly/react-core/dist/esm/components/Modal';
-import { Spinner } from "@patternfly/react-core/dist/esm/components/Spinner";
-import cockpit from 'cockpit';
 import { useDialogs } from 'dialogs.jsx';
 
-import { diskBusTypes, diskCacheModes, convertToUnit, getDefaultVolumeFormat, getNextAvailableTarget, getStorageVolumesUsage, getVmStoragePools } from '../../../helpers.js';
-import {
-    VolumeCreate, init_VolumeCreate, update_VolumeCreate, validate_VolumeCreate,
-    type VolumeCreateValue,
-} from '../../storagePools/storageVolumeCreateBody.jsx';
+import { diskBusTypes, diskCacheModes, getNextAvailableTarget } from '../../../helpers.js';
 import { domainGet, virtXmlHotAdd, virtXmlHotEdit, domainIsRunning } from '../../../libvirtApi/domain.js';
 import { storagePoolGetAll } from '../../../libvirtApi/storagePool.js';
-import { storageVolumeCreate } from '../../../libvirtApi/storageVolume.js';
-import { getPoolCollections } from '../../common/storage';
-import { appState } from '../../../state';
 
 import {
     useDialogState_async, DialogState,
@@ -35,49 +27,28 @@ import {
     DialogField,
     DialogError, DialogErrorMessage,
     DialogRadioSelect, DialogRadioSelectOption,
-    DialogDropdownSelect, DialogDropdownSelectObject,
+    DialogDropdownSelectObject,
     DialogTextInput,
     DialogCheckbox,
     DialogActionButton, DialogCancelButton,
 } from 'cockpit/dialog';
 
-import { FileAutoComplete } from '../../common/dialog';
 import { FileChooser } from "cockpit/react/FileChooser";
+
+import {
+    CreateNewValue, init_CreateNew, validate_CreateNew, CreateNew,
+    createNewDiskImage,
+    UseExistingValue, init_UseExisting, validate_UseExisting, UseExisting,
+    getPoolCollections,
+} from '../../common/storage';
 
 const _ = cockpit.gettext;
 
 const CREATE_NEW = 'create-new';
 const USE_EXISTING = 'use-existing';
-const CUSTOM_PATH = 'custom-path';
-
-const poolTypesNotSupportingVolumeCreation = ['iscsi', 'iscsi-direct', 'gluster', 'mpath'];
 
 function clearSerial(serial: string): string {
     return serial.replace(' ', '_').replace(/([^A-Za-z0-9_.+-]+)/gi, '');
-}
-
-function getFilteredVolumes(vmStoragePool: StoragePool, disks: Record<string, VMDisk>): StorageVolume[] {
-    const usedDiskPaths = Object.getOwnPropertyNames(disks)
-            .map(target => (disks[target].source && (disks[target].source.file || disks[target].source.volume || disks[target].source.dev)))
-            .filter(Boolean);
-
-    const filteredVolumes = (vmStoragePool.volumes || []).filter(volume => !usedDiskPaths.includes(volume.path) && !usedDiskPaths.includes(volume.name));
-
-    const filteredVolumesSorted = filteredVolumes.sort(function(a, b) {
-        return a.name.localeCompare(b.name);
-    });
-
-    return filteredVolumesSorted;
-}
-
-function getDiskUsageMessage(vms: VM[], storagePool: StoragePool, volumeName: string) {
-    const isVolumeUsed = getStorageVolumesUsage(vms, storagePool);
-
-    if (!isVolumeUsed[volumeName] || (isVolumeUsed[volumeName].length === 0))
-        return null;
-
-    const vmsUsing = isVolumeUsed[volumeName].join(', ');
-    return cockpit.format(_("This volume is already used by $0."), vmsUsing);
 }
 
 interface AdditionalOptionsValue {
@@ -206,256 +177,12 @@ const AdditionalOptions = ({
     );
 };
 
-interface CreateNewValue {
-    pool: StoragePool;
-    volume: VolumeCreateValue;
-
-    _pools: StoragePool[];
-}
-
-function init_CreateNew(pools: StoragePool[]): CreateNewValue | string {
-    const filtered_pools = pools.filter(p => !poolTypesNotSupportingVolumeCreation.includes(p.type));
-
-    if (filtered_pools.length == 0)
-        return _("No pools that allow volume creation");
-
-    return {
-        pool: filtered_pools[0],
-        volume: init_VolumeCreate(filtered_pools[0]),
-
-        _pools: filtered_pools,
-    };
-}
-
-function validate_CreateNew(field: DialogField<CreateNewValue | string>) {
-    const val = field.get();
-    if (typeof val == "string")
-        return;
-
-    const vc_field = field.at(val);
-    validate_VolumeCreate(vc_field.sub("volume"));
-}
-
-const CreateNew = ({
-    field,
-} : {
-    field: DialogField<CreateNewValue>,
-}) => {
-    const { _pools } = field.get();
-
-    useDialogOnChange(
-        field.sub("pool"),
-        p => update_VolumeCreate(field.sub("volume"), p)
-    );
-
-    return (
-        <>
-            <DialogDropdownSelectObject
-                label={_("Pool")}
-                field={field.sub("pool")}
-                options={_pools}
-                option_label={p => p.name}
-            />
-            <VolumeCreate field={field.sub("volume")} />
-        </>
-    );
-};
-
-interface ExistingPool {
-    name: string,
-    volumes: string[],
-
-    _storagePool: StoragePool,
-}
-
-interface UseExistingValue {
-    pool: ExistingPool,
-    volume: string,
-
-    _pools: ExistingPool[];
-    _vms: VM[];
-}
-
-function init_UseExisting(vm: VM, vms: VM[], pools: StoragePool[]): UseExistingValue | string {
-    const filtered_pools: ExistingPool[] = [];
-    for (const p of pools) {
-        const volumes = getFilteredVolumes(p, vm.disks);
-        if (volumes.length > 0) {
-            filtered_pools.push(
-                {
-                    name: p.name,
-                    volumes: volumes.map(v => v.name),
-                    _storagePool: p,
-                }
-            );
-        }
-    }
-
-    if (filtered_pools.length == 0)
-        return _("No usable storage volumes");
-
-    return {
-        pool: filtered_pools[0],
-        volume: filtered_pools[0].volumes[0],
-
-        _pools: filtered_pools,
-        _vms: vms,
-    };
-}
-
-const UseExisting = ({
-    field,
-} : {
-    field: DialogField<UseExistingValue>,
-}) => {
-    const { pool, volume, _pools, _vms } = field.get();
-
-    useDialogOnChange(
-        field.sub("pool"),
-        p => field.sub("volume").set(p.volumes[0])
-    );
-
-    const diskUsageMessage = pool._storagePool && getDiskUsageMessage(_vms, pool._storagePool, volume);
-
-    return (
-        <>
-            <DialogDropdownSelectObject
-                label={_("Pool")}
-                field={field.sub("pool")}
-                options={_pools}
-                option_label={p => p.name}
-            />
-            <DialogDropdownSelectObject
-                label={_("Volume")}
-                field={field.sub("volume")}
-                options={pool.volumes}
-                warning={diskUsageMessage}
-            />
-        </>
-    );
-};
-
-interface FileInfo {
-    format: string;
-    usesBackingFile: boolean;
-}
-
-type FileInfoCache = Record<string, FileInfo>;
-
-async function getFileInfo(file: string, cache: FileInfoCache): Promise<FileInfo> {
-    if (file in cache)
-        return cache[file];
-
-    const file_header = await cockpit.spawn(
-        ["head", "--bytes=16", file],
-        { binary: true, err: "message", superuser: "try" }
-    );
-
-    // https://git.qemu.org/?p=qemu.git;a=blob;f=docs/interop/qcow2.txt
-    let result;
-    if (file_header[0] == 81 && file_header[1] == 70 &&
-        file_header[2] == 73 && file_header[3] == 251) {
-        result = {
-            format: "qcow2",
-            // All zeros, no backing file offset
-            usesBackingFile: !file_header.slice(8).every(bytes => bytes === 0),
-        };
-    } else {
-        result = {
-            format: "raw",
-            usesBackingFile: false,
-        };
-    }
-
-    cache[file] = result;
-    return result;
-}
-
-interface CustomPathValue {
-    file: string,
-    device: "disk" | "cdrom",
-    _fileInfoCache: FileInfoCache,
-}
-
-function init_CustomPath(): CustomPathValue {
-    return {
-        file: "",
-        device: "disk",
-        _fileInfoCache: {},
-    };
-}
-
-function validate_CustomPath(field: DialogField<CustomPathValue>) {
-    const { _fileInfoCache } = field.get();
-    field.sub("file").validate_async(async file => {
-        if (!file)
-            return _("Path cannot be empty");
-
-        const { usesBackingFile } = await getFileInfo(file, _fileInfoCache);
-        if (usesBackingFile)
-            return _("Importing an image with a backing file is unsupported");
-    });
-}
-
-const CustomPath = ({
-    field,
-} : {
-    field: DialogField<CustomPathValue>,
-}) => {
-    useDialogOnChange(
-        field.sub("file"),
-        val => {
-            if (val.match(/\.iso$/i))
-                field.sub("device").set("cdrom");
-        }
-    );
-
-    return (
-        <>
-            <FileAutoComplete
-                label={_("Custom path")}
-                field={field.sub("file")}
-                placeholder={_("Path to file on host's file system")}
-            />
-            <DialogDropdownSelect
-                label={_("Device")}
-                field={field.sub("device")}
-                options={
-                    [
-                        { value: "disk", label: _("Disk image file") },
-                        { value: "cdrom", label: _("CD/DVD disc") },
-                    ]
-                }
-            />
-        </>
-    );
-};
-
-function getPoolFormatAndDevice(pool: StoragePool | undefined, volName: string | false) {
-    const params: { format: string, device: VMDiskDevice } = {
-        format: pool ? getDefaultVolumeFormat(pool) || "" : "",
-        device: "disk"
-    };
-    if (pool && volName && ['dir', 'fs', 'netfs', 'gluster', 'vstorage'].indexOf(pool.type) > -1) {
-        const volume = (pool.volumes || []).find(vol => vol.name === volName);
-        if (volume?.format) {
-            params.format = volume.format;
-            if (volume.format === "iso")
-                params.device = "cdrom";
-        }
-    }
-    return params;
-}
-
-const sortFunction = (poolA: StoragePool, poolB: StoragePool) => poolA.name.localeCompare(poolB.name);
-
-type Mode = typeof USE_EXISTING | typeof CUSTOM_PATH | typeof CREATE_NEW;
+type Mode = typeof CREATE_NEW | typeof USE_EXISTING;
 
 interface AddDiskValues {
     mode: Mode,
-    custom_path: CustomPathValue,
-    use_existing: UseExistingValue | string,
-    create_new: CreateNewValue | string,
+    create_new: CreateNewValue,
+    use_existing: UseExistingValue,
     permanent: boolean,
     additional_options: AdditionalOptionsValue,
 }
@@ -470,29 +197,10 @@ export const AddDisk = ({
     const Dialogs = useDialogs();
 
     async function init(): Promise<AddDiskValues> {
-        const vms = await appState.getVms();
-
-        // Refresh storage volume list before displaying the dialog.
-        // There are recently no Libvirt events for storage volumes and polling is ugly.
-        // https://bugzilla.redhat.com/show_bug.cgi?id=1578836
-        await storagePoolGetAll({ connectionName: vm.connectionName });
-        const pools = getVmStoragePools(vm.connectionName).sort(sortFunction);
-
-        const custom_path = init_CustomPath();
-        const use_existing = init_UseExisting(vm, vms, pools);
-        const create_new = init_CreateNew(pools);
-
-        let mode: AddDiskValues["mode"] = CUSTOM_PATH;
-        if (typeof create_new != "string")
-            mode = CREATE_NEW;
-        else if (typeof use_existing != "string")
-            mode = USE_EXISTING;
-
         return {
-            mode,
-            custom_path,
-            use_existing,
-            create_new,
+            mode: CREATE_NEW,
+            create_new: await init_CreateNew(vm.name, vm.connectionName),
+            use_existing: init_UseExisting(vm.connectionName),
             permanent: vm.persistent,
             additional_options: init_AdditionalOptions(vm, "disk"),
         };
@@ -501,99 +209,70 @@ export const AddDisk = ({
     function validate(dlg: DialogState<AddDiskValues>) {
         if (dlg.values.mode == CREATE_NEW)
             validate_CreateNew(dlg.field("create_new"));
-        if (dlg.values.mode == CUSTOM_PATH)
-            validate_CustomPath(dlg.field("custom_path"));
+        else if (dlg.values.mode == USE_EXISTING)
+            validate_UseExisting(dlg.field("use_existing"));
         validate_AdditionalOptions(dlg.field("additional_options"));
     }
 
     function get_device(values: AddDiskValues): VMDiskDevice {
         const { mode } = values;
-        if (mode == USE_EXISTING && typeof values.use_existing != "string") {
-            const { pool, volume } = values.use_existing;
-            return getPoolFormatAndDevice(pool._storagePool, volume).device;
-        } else if (mode == CREATE_NEW) {
+        if (mode == CREATE_NEW) {
             return "disk";
-        } else if (mode == CUSTOM_PATH) {
-            return values.custom_path.device;
+        } else if (mode == USE_EXISTING) {
+            return values.use_existing.device;
         } else
             return "disk";
     }
 
-    function update_bus() {
-        cockpit.assert(dlg instanceof DialogState);
-        const device = get_device(dlg.values);
-        if (device)
-            update_AdditionalOptions(dlg.field("additional_options"), vm, device);
-    }
-
     const dlg = useDialogState_async<AddDiskValues>(init, validate);
 
-    /* XXX - this is annoying. We want to update the bus type on every
-       change to the dialog, except in the AdditionalOptions
-       component.
-     */
+    const mode_options: DialogRadioSelectOption<Mode>[] = [
+        {
+            value: CREATE_NEW,
+            label: _("Create a new disk image"),
+        },
+        {
+            value: USE_EXISTING,
+            label: _("Use an existing disk image, block device, or storage volume"),
+        },
+    ];
 
-    function useUpateBus(tag: keyof AddDiskValues) {
-        useDialogOnChange(dlg instanceof DialogState && dlg.field(tag), update_bus);
+    function useUpdateAdditionalOptionsOnChange(tag: keyof AddDiskValues) {
+        useDialogOnChange(
+            dlg instanceof DialogState && dlg.field(tag),
+            () => {
+                cockpit.assert(dlg instanceof DialogState);
+                const device = get_device(dlg.values);
+                if (device)
+                    update_AdditionalOptions(dlg.field("additional_options"), vm, device);
+            }
+        );
     }
 
-    useUpateBus("mode");
-    useUpateBus("create_new");
-    useUpateBus("use_existing");
-    useUpateBus("custom_path");
+    useUpdateAdditionalOptionsOnChange("mode");
+    useUpdateAdditionalOptionsOnChange("create_new");
+    useUpdateAdditionalOptionsOnChange("use_existing");
 
     let defaultBody;
 
-    if (!dlg) {
-        defaultBody = (
-            <Bullseye>
-                <Spinner />
-            </Bullseye>
-        );
-    } else if (dlg instanceof DialogError) {
-        defaultBody = null;
-    } else {
-        const { mode, use_existing, create_new } = dlg.values;
-
-        const mode_options: DialogRadioSelectOption<Mode>[] = [
-            {
-                value: CREATE_NEW,
-                label: _("Create new"),
-                excuse: typeof create_new == "string" ? create_new : undefined,
-            },
-            {
-                value: USE_EXISTING,
-                label: _("Use existing"),
-                excuse: typeof use_existing == "string" ? use_existing : undefined,
-            },
-            {
-                value: CUSTOM_PATH,
-                label: _("Custom path")
-            },
-        ];
-
+    if (dlg instanceof DialogState) {
+        const { mode } = dlg.values;
         defaultBody = (
             <>
                 <Form onSubmit={e => e.preventDefault()} isHorizontal>
                     <DialogRadioSelect
                         isInline
-                        label={_("Source")}
+                        label={" "}
                         field={dlg.field("mode")}
                         options={mode_options}
                     />
                     {
-                        mode === CREATE_NEW && typeof dlg.values.create_new !== "string"
-                            ? <CreateNew field={dlg.field("create_new").at(dlg.values.create_new)} />
-                            : null
+                        mode === CREATE_NEW &&
+                            <CreateNew field={dlg.field("create_new")} />
                     }
                     {
-                        mode === USE_EXISTING && typeof dlg.values.use_existing !== "string"
-                            ? <UseExisting field={dlg.field("use_existing").at(dlg.values.use_existing)} />
-                            : null
-                    }
-                    {
-                        mode === CUSTOM_PATH &&
-                            <CustomPath field={dlg.field("custom_path")} />
+                        mode === USE_EXISTING &&
+                            <UseExisting field={dlg.field("use_existing")} />
                     }
                     {
                         vm.persistent && domainIsRunning(vm.state) &&
@@ -638,50 +317,28 @@ export const AddDisk = ({
                 },
             };
 
-            if (values.mode === CREATE_NEW && typeof values.create_new != "string") {
+            if (values.mode === CREATE_NEW) {
                 const params = values.create_new;
-                const size = convertToUnit(params.volume.newSize.size, params.volume.newSize.unit, 'MiB');
-                await storageVolumeCreate({
-                    connectionName: vm.connectionName,
-                    poolName: params.pool.name,
-                    volName: params.volume.name,
-                    size,
-                    format: params.volume.format,
-                });
+                const path = await createNewDiskImage(params, vm.name);
                 await virtXmlHotAdd(
                     vm,
                     "disk",
                     {
-                        vol: params.pool.name + "/" + params.volume.name,
-                        format: params.volume.format,
+                        path,
+                        format: params.name.format,
                         ...common,
                     },
                     values.permanent,
                 );
-            } else if (values.mode == CUSTOM_PATH) {
-                const params = values.custom_path;
-                const file_info = await getFileInfo(params.file, params._fileInfoCache);
+            } else if (values.mode == USE_EXISTING) {
+                const params = values.use_existing;
                 await virtXmlHotAdd(
                     vm,
                     "disk",
                     {
                         path: params.file,
-                        format: file_info.format,
+                        format: params.format,
                         device: params.device,
-                        ...common,
-                    },
-                    values.permanent,
-                );
-            } else if (values.mode == USE_EXISTING && typeof values.use_existing != "string") {
-                const params = values.use_existing;
-                const { device, format } = getPoolFormatAndDevice(params.pool._storagePool, params.volume);
-                await virtXmlHotAdd(
-                    vm,
-                    "disk",
-                    {
-                        vol: params.pool.name + "/" + params.volume,
-                        format,
-                        device,
                         ...common,
                     },
                     values.permanent,
@@ -694,6 +351,8 @@ export const AddDisk = ({
             throw DialogError.fromError(_("Disk failed to be added"), ex);
         }
     }
+
+    const overwrite = dlg instanceof DialogState && dlg.values.mode == CREATE_NEW && dlg.values.create_new.exists;
 
     return (
         <Modal
@@ -709,8 +368,13 @@ export const AddDisk = ({
                 {defaultBody}
             </ModalBody>
             <ModalFooter>
-                <DialogActionButton dialog={dlg} action={add_disk} onClose={Dialogs.close}>
-                    {_("Add")}
+                <DialogActionButton
+                    dialog={dlg}
+                    action={add_disk}
+                    onClose={Dialogs.close}
+                    variant={overwrite ? "danger" : "primary"}
+                >
+                    {overwrite ? _("Overwrite and add") : _("Add")}
                 </DialogActionButton>
                 <DialogCancelButton dialog={dlg} onClose={Dialogs.close} />
             </ModalFooter>
